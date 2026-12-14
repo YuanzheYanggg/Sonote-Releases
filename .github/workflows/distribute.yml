@@ -1,0 +1,47 @@
+name: Publish Sonote
+on:
+  push:
+    branches: ['ship/v*']
+
+permissions:
+  contents: write
+
+concurrency: sonote-release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify delivery and publish from the distribution repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#ship/}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          base=$(git rev-parse HEAD^)
+          test "$base" = "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          dmg="Sonote-${tag#v}-arm64.dmg"
+          expected=$(printf '%s\n' "delivery/$dmg" "delivery/$dmg.sha256" delivery/latest.json | LC_ALL=C sort)
+          test "$(git diff --name-only "$base" HEAD | LC_ALL=C sort)" = "$expected"
+          cd delivery
+          sha=$(sha256sum "$dmg" | cut -d ' ' -f1)
+          test "$(cat "$dmg.sha256")" = "$sha  $dmg"
+          jq -e --arg tag "$tag" --arg dmg "$dmg" --arg sha "$sha" \
+            --arg repo "https://github.com/$GITHUB_REPOSITORY" --argjson bytes "$(stat -c %s "$dmg")" '
+            .tag == $tag and .version == $tag[1:] and
+            .release_url == ($repo+"/releases/tag/"+$tag) and
+            (.assets.macos_arm64_dmg |
+              .filename == $dmg and .size_bytes == $bytes and .sha256 == $sha and
+              .url == ($repo+"/releases/download/"+$tag+"/"+$dmg))
+          ' latest.json
+          jq -r '.notes // ""' latest.json > "$RUNNER_TEMP/notes.md"
+          gh release create "$tag" "$dmg" "$dmg.sha256" latest.json \
+            --repo "$GITHUB_REPOSITORY" --target "$base" --title "Sonote $tag" \
+            --notes-file "$RUNNER_TEMP/notes.md"
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
+
